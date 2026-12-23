@@ -35,7 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 /** Every MySQL migration has a PostgreSQL twin of the same name, with the same ${placeholders}. Hermetic: reads files only. */
 class MigrationTwinsTest {
 
-    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{[A-Za-z]+\\}");
+    private static final Pattern PLACEHOLDER = Pattern.compile("\\$\\{[^}]+\\}");
 
     private static Path dir(String set, String kind) {
         return Path.of("src/main/resources/sql/" + set + "/" + kind);
