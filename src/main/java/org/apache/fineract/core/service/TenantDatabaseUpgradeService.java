@@ -83,7 +83,7 @@ public class TenantDatabaseUpgradeService {
                     boolean historyConverted = FlywayHistoryTableUpgrade.upgradeIfNeeded(tenantDataSource);
                     final Flyway fw = Flyway.configure()
                             .dataSource(tenantDataSource)
-                            .locations("sql/migrations/tenant")
+                            .locations(migrationLocation(datasourceProperties.common().subprotocol(), "tenant"))
                             .baselineOnMigrate(true)
                             .outOfOrder(true)
                             .placeholders(placeholders)
@@ -129,7 +129,7 @@ public class TenantDatabaseUpgradeService {
         boolean historyConverted = FlywayHistoryTableUpgrade.upgradeIfNeeded(coreDataSource);
         final Flyway fw = Flyway.configure()
                 .dataSource(coreDataSource)
-                .locations("sql/migrations/core")
+                .locations(migrationLocation(datasourceProperties.common().subprotocol(), "core"))
                 .baselineOnMigrate(true)
                 .outOfOrder(true)
                 .load();
@@ -138,5 +138,10 @@ public class TenantDatabaseUpgradeService {
             fw.repair();
         }
         fw.migrate();
+    }
+
+    /** PostgreSQL has its own migration set; every other subprotocol keeps the MySQL one. */
+    static String migrationLocation(String subprotocol, String kind) {
+        return ("postgresql".equalsIgnoreCase(subprotocol) ? "sql/migrations-postgresql/" : "sql/migrations/") + kind;
     }
 }
