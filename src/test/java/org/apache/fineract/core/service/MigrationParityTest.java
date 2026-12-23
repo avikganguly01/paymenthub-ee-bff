@@ -18,6 +18,7 @@
  */
 package org.apache.fineract.core.service;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import jakarta.persistence.Column;
@@ -27,6 +28,7 @@ import jakarta.persistence.Transient;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
@@ -188,6 +190,27 @@ class MigrationParityTest {
         assertTrue(bad.isEmpty(), String.join("\n", bad));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = { "core", "tenant" })
+    void bothSetsSeedTheSameRows(String kind) throws Exception {
+        requireMigrations(kind);
+        String s = schemaName(kind);
+        try {
+            String version = applyPostgres(kind, s);
+            applyMysql(kind, s, version);
+            Map<String, List<String>> pg = rows(pgConnection(), s, false);
+            Map<String, List<String>> my = rows(mysqlConnection(), s, true);
+            for (String table : new TreeSet<>(my.keySet())) {
+                if (pg.containsKey(table)) {
+                    assertEquals(my.get(table), pg.get(table), kind + ": rows of " + table + " differ (mysql vs postgresql)");
+                }
+            }
+        } finally {
+            drop(s);
+            dropMysql(s);
+        }
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private static String schemaName(String kind) {
@@ -238,6 +261,43 @@ class MigrationParityTest {
         try (Connection c = mysqlConnection(); Statement st = c.createStatement()) {
             st.execute("DROP DATABASE IF EXISTS " + database);
         }
+    }
+
+    /** table to its sorted rows; a row is its "column=value" pairs sorted by lowercase column name (column order differs between the sets). */
+    private static Map<String, List<String>> rows(Connection c, String schema, boolean mysql) throws SQLException {
+        Map<String, List<String>> out = new TreeMap<>();
+        try (c; Statement st = c.createStatement()) {
+            List<String> tables = new ArrayList<>();
+            try (ResultSet rs = st.executeQuery("select table_name from information_schema.tables where table_schema = '" + schema
+                    + "' and table_type = 'BASE TABLE'")) {
+                while (rs.next()) {
+                    tables.add(rs.getString(1));
+                }
+            }
+            for (String table : tables) {
+                if (table.equalsIgnoreCase("flyway_schema_history")) {
+                    continue;
+                }
+                List<String> rows = new ArrayList<>();
+                try (ResultSet rs = st.executeQuery("select * from " + schema + "." + table)) {
+                    int n = rs.getMetaData().getColumnCount();
+                    while (rs.next()) {
+                        TreeMap<String, String> row = new TreeMap<>();
+                        for (int i = 1; i <= n; i++) {
+                            Object v = rs.getObject(i);
+                            row.put(rs.getMetaData().getColumnLabel(i).toLowerCase(Locale.ROOT), v == null ? "null"
+                                    : v instanceof Boolean b ? (b ? "1" : "0")
+                                    : v instanceof Number ? new BigDecimal(v.toString()).stripTrailingZeros().toPlainString()
+                                    : v.toString());
+                        }
+                        rows.add(row.toString());
+                    }
+                }
+                rows.sort(null);
+                out.put(table.toLowerCase(Locale.ROOT), rows);
+            }
+        }
+        return out;
     }
 
     private static String family(String dataType, String len, String prec, String scale) {
