@@ -27,10 +27,8 @@ import jakarta.persistence.Transient;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -41,13 +39,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
-import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.annotation.ClassPathScanningCandidateComponentProvider;
@@ -56,27 +50,18 @@ import org.springframework.core.io.support.PathMatchingResourcePatternResolver;
 import org.springframework.core.type.filter.AnnotationTypeFilter;
 
 /**
- * Applies the MySQL migration set to H2 (MySQL mode) and the PostgreSQL set to a scratch schema on a real PostgreSQL, then
- * compares them. Switched on by OPS_APP_PG_TEST_URL (+ _USER, _PASSWORD); creates and drops its own parity_* schemas and never
- * touches public. Runs per kind (core, tenant); a kind with no PostgreSQL migrations yet is skipped (tenant only).
+ * Applies the MySQL migration set to a scratch database on a real MySQL (5.7, the engine Gazelle deploys) and the PostgreSQL set to a
+ * scratch schema on a real PostgreSQL, then compares them. Switched on by OPS_APP_MYSQL_TEST_URL and OPS_APP_PG_TEST_URL (each with
+ * _USER and _PASSWORD); creates and drops its own parity_* database/schema and never touches public. Runs per kind (core, tenant); a
+ * kind with no PostgreSQL migrations yet is skipped (tenant only).
  */
 @EnabledIfEnvironmentVariable(named = "OPS_APP_PG_TEST_URL", matches = ".+")
+@EnabledIfEnvironmentVariable(named = "OPS_APP_MYSQL_TEST_URL", matches = ".+")
 class MigrationParityTest {
-
-    private static final Pattern VERSION = Pattern.compile("^V(\\d+(?:[._]\\d+)*)__.*\\.sql$");
-
-    /** Literal MySQL text to the replacement H2 needs. Only applied to the temp copy, never to the MySQL files. */
-    private static final Map<String, String> H2_MYSQL_REWRITES = Map.of(
-            // core/V2__tenant-server-connections.sql: H2 rejects the quoted collation, 'Syntax error in SQL statement "...COLLATE=[*]'utf8_general_ci'";
-            // expected "identifier"'. The collation has no bearing on the column set compared here.
-            "COLLATE='utf8_general_ci'", "");
 
     private static final Map<String, String> PLACEHOLDERS = Map.of("tenantDatabase", "parity", "userAccessTokenValidity", "3600",
             "userRefreshTokenValidity", "3600", "clientAccessTokenValidity", "3600", "channelClientSecret", "secret",
             "identityProviderResourceId", "identity");
-
-    @TempDir
-    Path tmp;
 
     @ParameterizedTest
     @ValueSource(strings = { "core", "tenant" })
@@ -84,9 +69,10 @@ class MigrationParityTest {
         requireMigrations(kind);
         String s = schemaName(kind);
         try {
-            applyPostgres(kind, s);
-            Map<String, String> pg = columns(pgConnection(), s);
-            Map<String, String> my = columns(h2Connection(kind), "public");
+            String version = applyPostgres(kind, s);
+            applyMysql(kind, s, version);
+            Map<String, String> pg = describe(pgConnection(), null, s);
+            Map<String, String> my = describe(mysqlConnection(), s, null);
             List<String> diff = new ArrayList<>();
             for (String k : new TreeSet<>(my.keySet())) {
                 if (!pg.containsKey(k)) {
@@ -103,6 +89,7 @@ class MigrationParityTest {
             assertTrue(diff.isEmpty(), kind + ":\n" + String.join("\n", diff.stream().sorted().toList()));
         } finally {
             drop(s);
+            dropMysql(s);
         }
     }
 
@@ -186,7 +173,7 @@ class MigrationParityTest {
                     ResultSet rs = st.executeQuery("select table_name, column_name, data_type from information_schema.columns "
                             + "where table_schema = '" + s + "'")) {
                 while (rs.next()) {
-                    types.put(rs.getString(1).toLowerCase(Locale.ROOT) + "." + rs.getString(2).toLowerCase(Locale.ROOT), rs.getString(3));
+                    types.put(rs.getString(1) + "." + rs.getString(2), rs.getString(3));
                 }
             }
             for (String[] w : wanted) {
@@ -208,32 +195,14 @@ class MigrationParityTest {
     }
 
     private static Resource[] postgresFiles(String kind) throws IOException {
-        try {
-            return new PathMatchingResourcePatternResolver().getResources("classpath:sql/migrations-postgresql/" + kind + "/V*.sql");
-        } catch (java.io.FileNotFoundException absent) { // the folder does not exist yet
-            return new Resource[0];
-        }
+        return new PathMatchingResourcePatternResolver().getResources("classpath*:sql/migrations-postgresql/" + kind + "/V*.sql");
     }
 
     /** core must have PostgreSQL migrations (the test fails if not); tenant is skipped while it has none. */
-    private static void requireMigrations(String kind) throws IOException {
+    private static void requireMigrations(String kind) throws Exception {
         boolean has = postgresFiles(kind).length > 0;
         Assumptions.assumeTrue(has || kind.equals("core"), kind + " has no PostgreSQL migrations yet");
         assertTrue(has, kind + " has no PostgreSQL migrations");
-    }
-
-    private static MigrationVersion highest(String kind) throws IOException {
-        MigrationVersion best = null;
-        for (Resource r : postgresFiles(kind)) {
-            Matcher m = VERSION.matcher(r.getFilename());
-            if (m.matches()) {
-                MigrationVersion v = MigrationVersion.fromVersion(m.group(1));
-                if (best == null || v.compareTo(best) > 0) {
-                    best = v;
-                }
-            }
-        }
-        return best;
     }
 
     private static Connection pgConnection() throws SQLException {
@@ -241,10 +210,11 @@ class MigrationParityTest {
                 System.getenv("OPS_APP_PG_TEST_PASSWORD"));
     }
 
-    private static void applyPostgres(String kind, String schema) {
-        Flyway.configure().dataSource(System.getenv("OPS_APP_PG_TEST_URL"), System.getenv("OPS_APP_PG_TEST_USER"),
+    /** Returns the version the PostgreSQL set migrated to; the MySQL side targets the same one. */
+    private static String applyPostgres(String kind, String schema) {
+        return Flyway.configure().dataSource(System.getenv("OPS_APP_PG_TEST_URL"), System.getenv("OPS_APP_PG_TEST_USER"),
                 System.getenv("OPS_APP_PG_TEST_PASSWORD")).schemas(schema).createSchemas(true).placeholders(PLACEHOLDERS)
-                .locations("classpath:sql/migrations-postgresql/" + kind).load().migrate();
+                .locations("classpath:sql/migrations-postgresql/" + kind).load().migrate().targetSchemaVersion;
     }
 
     private static void drop(String schema) throws SQLException {
@@ -253,52 +223,72 @@ class MigrationParityTest {
         }
     }
 
-    /** Copies the MySQL set (with the H2 rewrites) into a temp dir and migrates it into H2 up to the PostgreSQL set's highest version. */
-    private Connection h2Connection(String kind) throws IOException, SQLException {
-        Path dir = Files.createDirectories(tmp.resolve(kind));
-        for (Resource r : new PathMatchingResourcePatternResolver().getResources("classpath:sql/migrations/" + kind + "/V*.sql")) {
-            String sql = new String(r.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-            for (Map.Entry<String, String> e : H2_MYSQL_REWRITES.entrySet()) {
-                sql = sql.replace(e.getKey(), e.getValue());
-            }
-            Files.writeString(dir.resolve(r.getFilename()), sql, StandardCharsets.UTF_8);
+    private static Connection mysqlConnection() throws SQLException {
+        return DriverManager.getConnection(System.getenv("OPS_APP_MYSQL_TEST_URL"), System.getenv("OPS_APP_MYSQL_TEST_USER"),
+                System.getenv("OPS_APP_MYSQL_TEST_PASSWORD"));
+    }
+
+    private static void applyMysql(String kind, String database, String target) {
+        Flyway.configure().dataSource(System.getenv("OPS_APP_MYSQL_TEST_URL"), System.getenv("OPS_APP_MYSQL_TEST_USER"),
+                System.getenv("OPS_APP_MYSQL_TEST_PASSWORD")).schemas(database).createSchemas(true).placeholders(PLACEHOLDERS)
+                .locations("classpath:sql/migrations/" + kind).target(target).load().migrate();
+    }
+
+    private static void dropMysql(String database) throws SQLException {
+        try (Connection c = mysqlConnection(); Statement st = c.createStatement()) {
+            st.execute("DROP DATABASE IF EXISTS " + database);
         }
-        String url = "jdbc:h2:mem:" + kind + "_mysql;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
-        Flyway.configure().dataSource(url, "sa", "").placeholders(PLACEHOLDERS).locations("filesystem:" + dir.toAbsolutePath())
-                .target(highest(kind)).load().migrate();
-        return DriverManager.getConnection(url, "sa", "");
     }
 
     private static String family(String dataType, String len, String prec, String scale) {
-        return switch (dataType.toUpperCase(Locale.ROOT)) {
-            case "BOOLEAN", "TINYINT", "SMALLINT" -> "small";
-            case "INTEGER", "INT" -> "integer";
-            case "BIGINT" -> "bigint";
-            case "CHARACTER VARYING", "VARCHAR", "CHARACTER", "CHAR" -> "varchar(" + len + ")";
-            case "CHARACTER LARGE OBJECT", "CLOB", "TEXT" -> "text";
-            case "NUMERIC", "DECIMAL" -> "numeric(" + prec + "," + scale + ")";
-            case "DOUBLE PRECISION", "FLOAT", "REAL" -> "float";
-            case "TIMESTAMP", "TIMESTAMP WITHOUT TIME ZONE" -> "timestamp";
-            case "DATE" -> "date";
-            case "TIME", "TIME WITHOUT TIME ZONE" -> "time";
-            case "BINARY LARGE OBJECT", "BLOB", "BINARY VARYING", "BYTEA" -> "binary";
+        return switch (dataType.toLowerCase(Locale.ROOT)) {
+            case "boolean", "tinyint", "smallint", "bit" -> "small";
+            case "integer", "int" -> "integer";
+            case "bigint" -> "bigint";
+            case "character varying", "varchar" -> "varchar(" + len + ")";
+            case "text", "longtext" -> "text";
+            case "numeric", "decimal" -> "numeric(" + prec + "," + scale + ")";
+            case "timestamp", "datetime", "timestamp without time zone" -> "timestamp";
+            case "date" -> "date";
+            case "time", "time without time zone" -> "time";
             default -> dataType;
         };
     }
 
-    /** table.column to "family NULL|NOT NULL", names lowercased, flyway_schema_history left out. */
-    private static Map<String, String> columns(Connection c, String schema) throws SQLException {
+    /**
+     * "table.column" to "family NULL|NOT NULL", plus "table UNIQUE(a,b)" (index names ignored) to "unique". MySQL names are case-insensitive
+     * so they are lowercased; PostgreSQL names are kept as stored, so a quoted uppercase twin shows up as a difference. flyway_schema_history
+     * is left out. Exactly one of mysqlDatabase / pgSchema is set.
+     */
+    private static Map<String, String> describe(Connection c, String mysqlDatabase, String pgSchema) throws SQLException {
+        boolean mysql = mysqlDatabase != null;
+        String schema = mysql ? mysqlDatabase : pgSchema;
         Map<String, String> out = new TreeMap<>();
         try (c; Statement st = c.createStatement();
                 ResultSet rs = st.executeQuery("select table_name, column_name, is_nullable, data_type, character_maximum_length, "
-                        + "numeric_precision, numeric_scale from information_schema.columns where lower(table_schema) = '" + schema + "'")) {
+                        + "numeric_precision, numeric_scale from information_schema.columns where table_schema = '" + schema + "'")) {
             while (rs.next()) {
-                String table = rs.getString(1).toLowerCase(Locale.ROOT);
+                String table = mysql ? rs.getString(1).toLowerCase(Locale.ROOT) : rs.getString(1);
                 if (table.equals("flyway_schema_history")) {
                     continue;
                 }
-                out.put(table + "." + rs.getString(2).toLowerCase(Locale.ROOT), family(rs.getString(4), rs.getString(5), rs.getString(6),
-                        rs.getString(7)) + " " + ("YES".equals(rs.getString(3)) ? "NULL" : "NOT NULL"));
+                String column = mysql ? rs.getString(2).toLowerCase(Locale.ROOT) : rs.getString(2);
+                out.put(table + "." + column, family(rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)) + " "
+                        + ("YES".equals(rs.getString(3)) ? "NULL" : "NOT NULL"));
+            }
+            DatabaseMetaData md = c.getMetaData();
+            for (String table : out.keySet().stream().map(k -> k.substring(0, k.indexOf('.'))).distinct().toList()) {
+                Map<String, List<String>> keys = new TreeMap<>(); // index name -> ordered columns
+                try (ResultSet ix = mysql ? md.getIndexInfo(mysqlDatabase, null, table, true, false)
+                        : md.getIndexInfo(null, pgSchema, table, true, false)) {
+                    while (ix.next()) {
+                        if (ix.getString("COLUMN_NAME") != null) {
+                            String col = ix.getString("COLUMN_NAME");
+                            keys.computeIfAbsent(ix.getString("INDEX_NAME"), n -> new ArrayList<>()).add(mysql ? col.toLowerCase(Locale.ROOT) : col);
+                        }
+                    }
+                }
+                keys.values().forEach(cols -> out.put(table + " UNIQUE(" + String.join(",", cols) + ")", "unique"));
             }
         }
         return out;
