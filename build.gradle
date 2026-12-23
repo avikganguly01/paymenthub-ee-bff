@@ -77,8 +77,10 @@ dependencies {
     implementation 'org.apache.commons:commons-lang3'
     implementation 'com.zaxxer:HikariCP'
     implementation 'com.mysql:mysql-connector-j'
+    runtimeOnly 'org.postgresql:postgresql'
     implementation 'org.flywaydb:flyway-core'
     implementation 'org.flywaydb:flyway-mysql'
+    implementation 'org.flywaydb:flyway-database-postgresql'
     // Ehcache 2 (net.sf.ehcache) removed: Spring 6 dropped EhCacheCacheManager.
     // Caffeine provides the same TTL/max-size semantics (see CacheConfig).
     implementation 'com.github.ben-manes.caffeine:caffeine'
