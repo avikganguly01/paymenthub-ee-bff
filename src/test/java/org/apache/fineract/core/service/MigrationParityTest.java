@@ -264,6 +264,7 @@ class MigrationParityTest {
         boolean mysql = mysqlDatabase != null;
         String schema = mysql ? mysqlDatabase : pgSchema;
         Map<String, String> out = new TreeMap<>();
+        Map<String, String> stored = new TreeMap<>(); // map-key table name -> name as information_schema stores it
         try (c; Statement st = c.createStatement();
                 ResultSet rs = st.executeQuery("select table_name, column_name, is_nullable, data_type, character_maximum_length, "
                         + "numeric_precision, numeric_scale from information_schema.columns where table_schema = '" + schema + "'")) {
@@ -272,15 +273,17 @@ class MigrationParityTest {
                 if (table.equals("flyway_schema_history")) {
                     continue;
                 }
+                stored.put(table, rs.getString(1)); // getIndexInfo needs the stored name: case-sensitive on Linux MySQL
                 String column = mysql ? rs.getString(2).toLowerCase(Locale.ROOT) : rs.getString(2);
                 out.put(table + "." + column, family(rs.getString(4), rs.getString(5), rs.getString(6), rs.getString(7)) + " "
                         + ("YES".equals(rs.getString(3)) ? "NULL" : "NOT NULL"));
             }
             DatabaseMetaData md = c.getMetaData();
-            for (String table : out.keySet().stream().map(k -> k.substring(0, k.indexOf('.'))).distinct().toList()) {
+            for (Map.Entry<String, String> t : stored.entrySet()) {
+                String table = t.getKey();
                 Map<String, List<String>> keys = new TreeMap<>(); // index name -> ordered columns
-                try (ResultSet ix = mysql ? md.getIndexInfo(mysqlDatabase, null, table, true, false)
-                        : md.getIndexInfo(null, pgSchema, table, true, false)) {
+                try (ResultSet ix = mysql ? md.getIndexInfo(mysqlDatabase, null, t.getValue(), true, false)
+                        : md.getIndexInfo(null, pgSchema, t.getValue(), true, false)) {
                     while (ix.next()) {
                         if (ix.getString("COLUMN_NAME") != null) {
                             String col = ix.getString("COLUMN_NAME");
